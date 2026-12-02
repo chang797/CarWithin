@@ -21,6 +21,14 @@ final class NinebotOutput {
     private let queue = DispatchQueue(label: "CarWithin.ninebot", qos: .userInitiated)
     private var session: Session?
 
+    private var lastBMSReading: TimeInterval?
+
+    func setLastBMSReading(_ uptime: TimeInterval?) {
+        lastBMSReading = uptime
+        guard let session, session.usesJPEG else { return }
+        queue.async { session.lastBMSReading = uptime }
+    }
+
     private var bmsImage: CGImage?
     private var bmsConfiguration = ANTBMSCardConfiguration()
 
@@ -32,13 +40,14 @@ final class NinebotOutput {
 
     deinit { stop() }
 
-    func start(localAddress: String, targetAddress: String, mode: Mode, onState: @escaping (String) -> Void,
+    func start(localAddress: String, targetAddress: String, mode: Mode, repeatIdleMap: Bool = false, onState: @escaping (String) -> Void,
                onLog: @escaping (String) -> Void, requestKeyframe: @escaping () -> Void) {
         stop()
-        let next = Session(queue: queue, mode: mode, onState: onState, onLog: onLog, requestKeyframe: requestKeyframe)
+        let next = Session(queue: queue, mode: mode, repeatIdleMap: repeatIdleMap, onState: onState, onLog: onLog, requestKeyframe: requestKeyframe)
         session = next
-        let overlay = bmsImage, configuration = bmsConfiguration
+        let overlay = bmsImage, configuration = bmsConfiguration, readingTime = lastBMSReading
         queue.async {
+            next.lastBMSReading = readingTime
             next.setBMSOverlay(overlay, configuration: configuration)
             next.start(localAddress, targetAddress)
         }
@@ -82,9 +91,14 @@ final class NinebotOutput {
         private var jpegTimestamp: UInt32 = 0
         private var jpegFramesSent = 0
         private var jpegFramesDropped = 0
+        private var lastJPEGBytes = 0
         private var pendingJPEGInputTime: TimeInterval?
         private var lastJPEGDeliveryMS: Int?
-        private var lastJPEGReport = 0.0
+        var lastBMSReading: TimeInterval?
+        private var lastDecodedFrame: TimeInterval?
+        private var lastHeartbeatReceived: TimeInterval?
+        private var lastJPEGReport = -Double.infinity
+        private let repeatIdleMap: Bool
         // Only a reply to a recent, successfully sent probe can enable 4.3-inch video.
         private static let jpegReplyTimeout: TimeInterval = 4
         private var pendingJPEGHeartbeats: [UInt32: TimeInterval] = [:]
@@ -115,10 +129,11 @@ final class NinebotOutput {
             scheduleFreshJPEG()
         }
 
-        init(queue: DispatchQueue, mode: Mode, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
+        init(queue: DispatchQueue, mode: Mode, repeatIdleMap: Bool, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
              requestKeyframe: @escaping () -> Void) {
             self.queue = queue
             self.mode = mode
+            self.repeatIdleMap = mode == .fiveInch && repeatIdleMap
             if mode == .fourThreeInch { counter = .max }
             self.onState = onState
             self.onLog = onLog
@@ -144,12 +159,13 @@ final class NinebotOutput {
                 timer.setEventHandler { [weak self] in self?.tick() }
                 self.timer = timer
                 timer.resume()
-            } catch let error as NinebotSocketError where usesJPEG && (error.isTransient || error.isRoutingError) && startupRetries < 8 {
+            } catch let error as NinebotSocketError where startupRetries < 8 &&
+                    ((mode == .fiveInch && error.isAddressInUse) || (usesJPEG && (error.isTransient || error.isRoutingError))) {
                 startupRetries += 1
                 if startupRetries == 1 {
                     onLog(error.localizedDescription)
                 }
-                report(CWL("未收到仪表回应，请检查 Wi-Fi 和仪表 IP。"))
+                report(error.isAddressInUse ? CWL("投屏端口正在使用，正在等待释放…") : CWL("未收到仪表回应，请检查 Wi-Fi 和仪表 IP。"))
                 queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.start(local, target) }
             } catch { fail(error) }
         }
@@ -159,23 +175,25 @@ final class NinebotOutput {
         func cancel() { lock.withLock { cancelled = true } }
 
         func append(_ data: Data, keyframe: Bool) {
-            let (accepted, needsKeyframe) = lock.withLock {
-                guard !cancelled, acceptingFrames else { return (false, false) }
-                if queued >= 6 {
-                    let request = !skipping
-                    skipping = true
-                    return (false, request)
-                }
-                guard !skipping || keyframe else { return (false, false) }
+            let accepted = lock.withLock {
+                guard !cancelled, acceptingFrames else { return false }
+                guard queued < 6 else { skipping = true; return false }
+                guard !skipping || keyframe else { return false }
                 skipping = false
                 queued += 1
-                return (true, false)
+                return true
             }
-            if needsKeyframe { requestKeyframe() }
             guard accepted else { return }
             let inputTime = usesJPEG ? ProcessInfo.processInfo.systemUptime : nil
             queue.async { [self] in
-                defer { lock.withLock { queued -= 1 } }
+                defer {
+                    // Request the replacement keyframe when there is room to accept it.
+                    let needsKeyframe = lock.withLock {
+                        queued -= 1
+                        return queued == 0 && skipping && acceptingFrames && !cancelled
+                    }
+                    if needsKeyframe { requestKeyframe() }
+                }
                 guard lock.withLock({ !cancelled && acceptingFrames }) else { return }
                 decode(data, keyframe: keyframe, inputTime: inputTime)
             }
@@ -217,6 +235,7 @@ final class NinebotOutput {
                 }
                 if let error { throw error }
                 if let image {
+                    lastDecodedFrame = inputTime
                     latest = image
                     fresh = true
                     pendingJPEGInputTime = lastReply == nil ? nil : inputTime
@@ -268,12 +287,17 @@ final class NinebotOutput {
                                 onLog(CWL("九号 4.3 寸收到 RTCP 回应 #{1}", [String(describing: reply)]))
                             }
                             lastReply = sentAt
+                            lastHeartbeatReceived = now
                         } else {
                             lastReply = now
                         }
                     }
                 }
                 if usesJPEG {
+                    if now - lastJPEGReport >= 5 {
+                        lastJPEGReport = now
+                        onLog(saveJPEGReport(status))
+                    }
                     guard let lastReply else {
                         if now - origin >= Self.jpegReplyTimeout { report(CWL("未收到仪表回应，请检查 Wi-Fi 和仪表 IP。")) }
                         return
@@ -307,14 +331,16 @@ final class NinebotOutput {
                     }
                     guard kcp.canAcceptFrame, now >= nextVideoFrame else { return }
                 }
-                guard let latest, fresh || now - lastFrame >= 0.5 else { return }
+                let repeatForMap = repeatIdleMap && now - (lastReply ?? -.infinity) < 4
+                guard let latest, fresh || now - lastFrame >= (repeatForMap ? 0.2 : 0.5) else { return }
+                let idleKeyframe = repeatForMap && !fresh
                 if sevenInch {
                     let interval = 1 / Double(NinebotOutput.sevenInchFormat.fps)
                     nextVideoFrame = max(nextVideoFrame, now - interval / 2) + interval
                 }
                 lastFrame = now
                 fresh = false
-                guard let frame = encode(latest, at: now) else { return }
+                guard let frame = encode(latest, at: now, forceKeyframe: idleKeyframe) else { return }
                 let timestamp = UInt32(truncatingIfNeeded: Int64(now * 1_000))
                 let packets = packetizer.packets(for: frame.data, timestampMilliseconds: timestamp,
                                                 isKeyframe: frame.isKeyframe, repeatKeyframe: false)
@@ -374,6 +400,7 @@ final class NinebotOutput {
                 return
             }
             jpegTimestamp = UInt32(truncatingIfNeeded: Self.unixMilliseconds)
+            lastJPEGBytes = jpeg.count
             let packets = try jpegPacketizer.packets(for: jpeg, timestamp: jpegTimestamp)
             do {
                 for packet in packets {
@@ -385,29 +412,36 @@ final class NinebotOutput {
                 if let inputTime {
                     lastJPEGDeliveryMS = Int(((ProcessInfo.processInfo.systemUptime - inputTime) * 1_000).rounded())
                 }
-            } catch let error as NinebotSocketError where error.isTransient {
+            } catch let error as NinebotSocketError where error.isTransient || error.isRoutingError {
+                // A short Wi-Fi interruption can affect video before heartbeat expiry.
+                // Drop this JPEG; the heartbeat gate still stops output on sustained loss.
                 jpegFramesDropped += 1
-            }
-            if now - lastJPEGReport >= 5 {
-                lastJPEGReport = now
-                saveJPEGReport(status)
-                onLog(CWL("九号 4.3 寸 JPEG：已发送 {1} 帧，发送丢弃 {2} 帧，当前 {3} 字节", [String(describing: jpegFramesSent), String(describing: jpegFramesDropped), String(describing: jpeg.count)]))
             }
         }
 
-        private func saveJPEGReport(_ state: String) {
+        @discardableResult
+        private func saveJPEGReport(_ state: String) -> String {
+            let now = ProcessInfo.processInfo.systemUptime
+            func secondsSince(_ event: TimeInterval?) -> String {
+                event.map { String(format: "%.1f", max(0, now - $0)) } ?? "—"
+            }
             let time = DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .medium)
             let counts = CWL("手机已发送 {1} 帧，丢弃 {2} 帧。", [String(jpegFramesSent), String(jpegFramesDropped)])
-            var lines = [time, state, counts]
+            let ages = CWL("距最近事件（秒）：新画面 {1}，仪表回应 {2}，有效电池读数 {3}", [
+                secondsSince(lastDecodedFrame), secondsSince(lastHeartbeatReceived), secondsSince(lastBMSReading)
+            ])
+            var lines = [time, state, counts, ages]
             if let lastJPEGDeliveryMS {
                 lines.append(CWL("最近新画面：手机收到至发出 {1} ms", [String(lastJPEGDeliveryMS)]))
             }
             UserDefaults.standard.set(lines.joined(separator: "\n"), forKey: NinebotOutput.reportKey)
+            let packetStats = CWL("九号 4.3 寸 JPEG：已发送 {1} 帧，发送丢弃 {2} 帧，当前 {3} 字节", [String(jpegFramesSent), String(jpegFramesDropped), String(lastJPEGBytes)])
+            return [packetStats, ages].joined(separator: " ")
         }
 
         private static var unixMilliseconds: UInt64 { UInt64(Date().timeIntervalSince1970 * 1_000) }
 
-        private func encode(_ image: CVPixelBuffer, at now: Double) -> H264EncodedFrame? {
+        private func encode(_ image: CVPixelBuffer, at now: Double, forceKeyframe: Bool) -> H264EncodedFrame? {
             do {
                 if encoder == nil {
                     guard now - lastCodecFailure >= 0.5 else { return nil }
@@ -421,7 +455,7 @@ final class NinebotOutput {
                 }
                 guard let encoder else { return nil }
                 try encoder.encode(try fittedImage(image), presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
-                                   forceKeyframe: now - lastKeyframe >= 0.5)
+                                   forceKeyframe: forceKeyframe || now - lastKeyframe >= 0.5)
                 encoder.complete()
                 let result = lock.withLock {
                     defer { encoded = nil }
@@ -477,7 +511,7 @@ final class NinebotOutput {
             timer?.cancel()
             timer = nil
             if usesJPEG {
-                if !status.isEmpty { saveJPEGReport(status) }
+                if !status.isEmpty { onLog(saveJPEGReport(status)) }
                 if let lastReply, ProcessInfo.processInfo.systemUptime - lastReply < Self.jpegReplyTimeout {
                     try? control?.send(jpegPacketizer.bye(timestamp: jpegTimestamp, unixMilliseconds: Self.unixMilliseconds))
                 }

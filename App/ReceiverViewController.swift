@@ -240,6 +240,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     private let ninebotCardStatus = UILabel()
     private let ninebotStatus = StatusLabel()
+    private let ninebotRepeatIdleMapSwitch = UISwitch()
     private let ninebotAddressField = UITextField()
     private let ninebot43AddressField = UITextField()
     private var ninebotVehicle: NinebotVehicleConnection?
@@ -849,6 +850,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.log(CWL("视频显示失败：{1}", [String(describing: error.localizedDescription)]))
             }
         }
+        antBMS.onReadingTimeChanged = { [weak self] in self?.receiver.setNinebotBMSReadingTime($0) }
         antBMS.onLog = { [weak self] in self?.log($0) }
         antBMS.onImage = { [weak self] image, configuration in
             self?.receiver.setBMSOverlay(image, configuration: configuration)
@@ -1432,6 +1434,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if let mode = outputMode.ninebotMode {
             config.ninebotAddress = (activeNinebotAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             config.ninebotMode = mode
+            config.ninebotRepeatIdleMap = ninebotRepeatIdleMapSwitch.isOn
         }
         if outputMode.usesInstrumentWiFi {
             let screen = view.window?.screen ?? UIScreen.main
@@ -2212,6 +2215,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         zeehoAE4iBitrateControl.isEnabled = value
         zeehoAE4iEncodeProfileControl.isEnabled = value
         cfmotoAddressField.isEnabled = value
+        ninebotRepeatIdleMapSwitch.isEnabled = value
         ninebotAddressField.isEnabled = value
         ninebot43AddressField.isEnabled = value
         refreshNinebotQuickRePairButton()
@@ -2524,6 +2528,8 @@ extension ReceiverViewController {
         cfmotoAddressField.text = defaults.string(forKey: "cfmotoAddress") ?? "192.168.0.1"
         cfmotoAddressField.keyboardType = .decimalPad
         cfmotoAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
+        ninebotRepeatIdleMapSwitch.isOn = defaults.bool(forKey: "ninebotRepeatIdleMap")
+        ninebotRepeatIdleMapSwitch.addTarget(self, action: #selector(saveHeadUnitOutput), for: .valueChanged)
         ninebotAddressField.text = defaults.string(forKey: "ninebotAddress") ?? "192.168.1.1"
         ninebotAddressField.keyboardType = .decimalPad
         ninebotAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
@@ -2587,6 +2593,7 @@ extension ReceiverViewController {
         UserDefaults.standard.set(zeehoSEPlusAddressField.text ?? "", forKey: "zeehoSEPlusAddress")
         UserDefaults.standard.set(qjZeehoAddressField.text ?? "", forKey: "qjZeehoAddress")
         UserDefaults.standard.set(cfmotoAddressField.text ?? "", forKey: "cfmotoAddress")
+        UserDefaults.standard.set(ninebotRepeatIdleMapSwitch.isOn, forKey: "ninebotRepeatIdleMap")
         UserDefaults.standard.set(ninebotAddressField.text ?? "", forKey: "ninebotAddress")
         UserDefaults.standard.set(ninebot43AddressField.text ?? "", forKey: "ninebot43Address")
         UserDefaults.standard.set(tailingAddressField.text ?? "", forKey: "tailingAddress")
@@ -3582,6 +3589,7 @@ extension ReceiverViewController {
                                                icon: ("info.circle", .systemBlue), keepOfficialApp))
                 }
                 if fiveInch {
+                    instructions.append(.control(CWL("地图交替时加快静止画面重发"), icon: ("arrow.triangle.2.circlepath", .systemBlue), ninebotRepeatIdleMapSwitch))
                     instructions.append(.guide(CWL("端口被占用"), icon: ("exclamationmark.triangle", .systemOrange),
                         CWL("若提示 UDP 5012 被占用，先停止 CarWithin，退出九号出行投屏导航及其他投屏 App，再按上面的顺序重试。")))
                 }

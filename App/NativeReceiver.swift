@@ -95,6 +95,10 @@ final class NativeReceiver {
 
     /// BMS updates are serialized with output startup; CoreGraphics images are
     /// immutable and reused by the instrument encoder until the next update.
+    func setNinebotBMSReadingTime(_ uptime: TimeInterval?) {
+        queue.async { [weak self] in self?.ninebot.setLastBMSReading(uptime) }
+    }
+
     func setBMSOverlay(_ image: CGImage?, configuration: ANTBMSCardConfiguration) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -208,6 +212,7 @@ final class NativeReceiver {
             }
             if let target = configuration.ninebotAddress {
                 self.ninebot.start(localAddress: configuration.address, targetAddress: target, mode: configuration.ninebotMode,
+                    repeatIdleMap: configuration.ninebotRepeatIdleMap,
                     onState: { [weak self] in self?.onNinebotState?($0) },
                     onLog: { [weak self] in self?.log($0) },
                     requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: CWL("九号解码恢复")) })
