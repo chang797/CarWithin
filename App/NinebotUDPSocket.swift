@@ -121,11 +121,6 @@ enum NinebotSocketError: LocalizedError {
     case shortWrite(expected: Int, actual: Int)
     case closed
 
-    var isAddressInUse: Bool {
-        if case .operation(_, EADDRINUSE) = self { return true }
-        return false
-    }
-
     /// 发送缓冲区满或对端端口暂不可达，丢弃当前数据即可，不需要结束会话
     var isTransient: Bool {
         guard case .operation(_, let code) = self else { return false }
@@ -141,6 +136,11 @@ enum NinebotSocketError: LocalizedError {
         default:
             return false
         }
+    }
+
+    var isAddressInUse: Bool {
+        if case .operation(_, EADDRINUSE) = self { return true }
+        return false
     }
 
     var isRoutingError: Bool {
