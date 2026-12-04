@@ -145,11 +145,7 @@ final class NinebotOutput {
         private var lastJPEGBytes = 0
         private var pendingJPEGInputTime: TimeInterval?
         private var lastJPEGDeliveryMS: Int?
-        var lastBMSReading: TimeInterval?
-        private var lastDecodedFrame: TimeInterval?
-        private var lastHeartbeatReceived: TimeInterval?
-        private var lastJPEGReport = -Double.infinity
-        private let repeatIdleMap: Bool
+        private var lastJPEGReport = 0.0
         // Only a reply to a recent, successfully sent probe can enable 4.3-inch video.
         private static let jpegReplyTimeout: TimeInterval = 4
         private var pendingJPEGHeartbeats: [UInt32: TimeInterval] = [:]
@@ -175,6 +171,10 @@ final class NinebotOutput {
         private var nextVideoFrame = 0.0
         private var jpegSendScheduled = false
         private var status = ""
+        var lastBMSReading: TimeInterval?
+        private var lastDecodedFrame: TimeInterval?
+        private var lastHeartbeatReceived: TimeInterval?
+        private let repeatIdleMap: Bool
 
         func setBMSOverlay(_ image: CGImage?, configuration: ANTBMSCardConfiguration) {
             canvas.setBMSOverlay(image, configuration: configuration)
@@ -730,7 +730,7 @@ final class NinebotOutput {
             timer?.cancel()
             timer = nil
             if usesJPEG {
-                if !status.isEmpty { onLog(saveJPEGReport(status)) }
+                if !status.isEmpty { saveJPEGReport(status) }
                 if let lastReply, ProcessInfo.processInfo.systemUptime - lastReply < Self.jpegReplyTimeout {
                     try? control?.send(jpegPacketizer.bye(timestamp: jpegTimestamp, unixMilliseconds: Self.unixMilliseconds))
                 }
